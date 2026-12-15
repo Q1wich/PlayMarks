@@ -1,0 +1,44 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {openDemoDatabase} from '../src/demo-db.js';
+import {catalogInput} from '../src/catalog-admin.js';
+const auth=n=>'44000000-0000-0000-0000-'+String(n).padStart(12,'0');
+const path='catalog/uploads/11111111-1111-4111-8111-111111111111.jpg';
+test('catalog image URL and duplicate relationship validation',()=>{
+ const g='11111111-1111-4111-8111-111111111111';
+ const base={title:'New',description:'Test',year:2025,coverPath:path,genres:[g],platforms:[],stores:[],screenshots:[]};
+ assert.ok(catalogInput(base));
+ assert.equal(catalogInput({...base,coverPath:'../../not-allowed.jpg'}),null);
+ assert.equal(catalogInput({...base,genres:[g,g]}),null);
+ assert.equal(catalogInput({...base,trailer:'https://evil.example/video'}),null);
+});
+test('catalog rights, revisions, audit and archive transitions',async t=>{
+ const db=await openDemoDatabase();t.after(()=>db.close());
+ await db.exec('CREATE ROLE playmarks_write; CREATE SCHEMA playmarks_private; REVOKE ALL ON SCHEMA playmarks_private FROM PUBLIC; GRANT USAGE ON SCHEMA playmarks_private TO playmarks_write');
+ await db.exec(await readFile(new URL('../../database/drafts/011_catalog_admin.draft.sql',import.meta.url),'utf8'));
+ await db.query("UPDATE public.users SET role='admin' WHERE auth_user_id=$1",[auth(1)]);
+ await db.query("UPDATE public.users SET role='moderator' WHERE auth_user_id=$1",[auth(2)]);
+ const command=(n,op,id=null,data={})=>db.transaction(async c=>{
+  await c.exec('SET LOCAL ROLE playmarks_write');
+  return (await c.query('SELECT playmarks_private.catalog_command($1::uuid,$2::text,$3::uuid,$4::jsonb) AS result',[auth(n),op,id,JSON.stringify(data)])).rows[0].result;
+ });
+ await assert.rejects(command(3,'list'),{code:'CT403'});
+ const list=await command(2,'list');
+ const data={title:'New Test Game',description:'Example',year:2025,coverPath:path,genres:[list.genres[0].id],platforms:[],stores:[],screenshots:[]};
+ await assert.rejects(command(2,'apply',null,data),{code:'CT403'});
+ const proposal=await command(2,'propose',null,data);
+ const approved=await command(1,'approve',proposal.id);
+ assert.equal(approved.status,'approved');
+ const draft=await command(2,'detail',approved.gameId);
+ const edit=await command(2,'propose',approved.gameId,{...draft,title:'Proposed'});
+ await command(1,'apply',approved.gameId,{...draft,title:'Direct'});
+ assert.equal((await command(1,'approve',edit.id)).status,'stale');
+ assert.equal((await command(2,'detail',approved.gameId)).title,'Direct');
+ await assert.rejects(command(2,'archive',approved.gameId),{code:'CT403'});
+ assert.equal((await command(1,'archive',approved.gameId)).archived,true);
+ assert.equal((await command(1,'restore',approved.gameId)).archived,false);
+ assert.equal((await command(1,'detail',approved.gameId)).revision,4);
+ const changes=await db.query("SELECT action FROM public.moderation_log WHERE target_game_id=$1 ORDER BY id",[approved.gameId]);
+ assert.deepEqual(changes.rows.map(x=>x.action),['game_added','game_updated','game_archived','game_restored']);
+});
